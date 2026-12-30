@@ -1,0 +1,10 @@
+/target/
+/models/
+/dist/
+/tiny-gazzy-bot
+/tiny-gazzy-bot.exe
+.env
+.env.*
+!.env.example
+*.log
+*.token

@@ -1,0 +1,323 @@
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Chat {
+        chat_id: i64,
+        message_id: i64,
+        thread_id: Option<i64>,
+    },
+    Guest(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Media {
+    pub file_id: String,
+    pub size: Option<u64>,
+    pub duration: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Transcribe(Media),
+    Text(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Request {
+    pub target: Target,
+    pub user_id: i64,
+    pub action: Action,
+}
+
+pub fn route(update: &Value, username: &str) -> Option<Request> {
+    let guest = update.get("guest_message");
+    let message = guest.or_else(|| update.get("message"))?;
+    if message["from"]["is_bot"] == true || message.get("sender_chat").is_some() {
+        return None;
+    }
+    let user_id = message["from"]["id"].as_i64()?;
+    let text = message["text"].as_str().unwrap_or_default();
+    let command = text.split_whitespace().next().unwrap_or_default();
+    let addressed_help = ["/start", "/help"]
+        .iter()
+        .any(|verb| command.eq_ignore_ascii_case(&format!("{verb}@{username}")));
+
+    // A guest chat ID can coincide with an unrelated bot chat. Never use it to reply.
+    let target = if guest.is_some() || message.get("guest_query_id").is_some() {
+        let query_id = message["guest_query_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())?;
+        Target::Guest(query_id.to_owned())
+    } else {
+        match message["chat"]["type"].as_str()? {
+            "private" => {}
+            "group" | "supergroup" if addressed_help || mentioned(message, username) => {}
+            _ => return None,
+        }
+        Target::Chat {
+            chat_id: message["chat"]["id"].as_i64()?,
+            message_id: message["message_id"].as_i64()?,
+            thread_id: message["message_thread_id"].as_i64(),
+        }
+    };
+
+    let reply = message
+        .get("reply_to_message")
+        .or_else(|| message.get("external_reply"));
+    let action = if addressed_help || matches!(command, "/start" | "/help") {
+        help(username)
+    } else if let Some(media) = media(message).or_else(|| reply.and_then(media)) {
+        Action::Transcribe(media)
+    } else if reply.is_some() || message.get("document").is_some() {
+        Action::Text("Не вижу доступной записи. Пришлите мне в личку голосовое, кружок, аудиофайл или видео со звуком.".into())
+    } else {
+        help(username)
+    };
+    Some(Request {
+        target,
+        user_id,
+        action,
+    })
+}
+
+fn help(username: &str) -> Action {
+    Action::Text(format!(
+        "Пришлите мне в личку голосовое, кружок, аудиофайл или видео со звуком. Я верну текст.\n\n\
+         В другом чате нажмите «Ответить» на записи и отправьте @{username}. Расшифровку увидят участники чата."
+    ))
+}
+
+fn mentioned(message: &Value, username: &str) -> bool {
+    let (text, entities) = match message["text"].as_str() {
+        Some(text) => (text, &message["entities"]),
+        None => (
+            message["caption"].as_str().unwrap_or_default(),
+            &message["caption_entities"],
+        ),
+    };
+    let tag = format!("@{username}").to_ascii_lowercase();
+    let Some(entities) = entities.as_array() else {
+        return text.trim().eq_ignore_ascii_case(&tag);
+    };
+    // Telegram offsets are UTF-16 code units, even for text containing emoji.
+    let units: Vec<_> = text.to_ascii_lowercase().encode_utf16().collect();
+    entities.iter().any(|entity| {
+        let Some(start) = entity["offset"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            return false;
+        };
+        entity["type"] == "mention"
+            && entity["length"].as_u64() == Some(tag.len() as u64)
+            && units
+                .get(start..)
+                .is_some_and(|tail| tail.iter().copied().take(tag.len()).eq(tag.encode_utf16()))
+    })
+}
+
+fn media(message: &Value) -> Option<Media> {
+    // Telegram also exposes silent animations as documents.
+    if message.get("animation").is_some() {
+        return None;
+    }
+    let file = ["voice", "video_note", "audio", "video", "live_photo"]
+        .iter()
+        .find_map(|key| message.get(key))
+        .or_else(|| message.get("document").filter(|doc| media_document(doc)))?;
+    Some(Media {
+        file_id: file["file_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())?
+            .to_owned(),
+        size: file["file_size"].as_u64(),
+        duration: file["duration"].as_u64(),
+    })
+}
+
+fn media_document(document: &Value) -> bool {
+    let mime = document["mime_type"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/ogg" {
+        return true;
+    }
+    let Some(name) = document["file_name"].as_str() else {
+        // Both metadata fields are optional. Let FFmpeg inspect untyped files.
+        return mime.is_empty() || mime == "application/octet-stream";
+    };
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "aac"
+            | "aiff"
+            | "amr"
+            | "flac"
+            | "m4a"
+            | "mka"
+            | "mp3"
+            | "oga"
+            | "ogg"
+            | "opus"
+            | "wav"
+            | "wma"
+            | "3gp"
+            | "avi"
+            | "m4v"
+            | "mkv"
+            | "mov"
+            | "mp4"
+            | "mpeg"
+            | "mpg"
+            | "webm"
+            | "wmv"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn message() -> Value {
+        json!({
+            "message_id": 88, "from": {"id": 7, "is_bot": false},
+            "chat": {"type": "private", "id": 7}
+        })
+    }
+
+    #[test]
+    fn accepts_voice_round_video_audio_and_video_in_private() {
+        for kind in ["voice", "video_note", "audio", "video"] {
+            let mut msg = message();
+            msg[kind] = json!({"file_id": "download", "file_unique_id": "other",
+                               "file_size": 5_000_000_000_u64, "duration": 12});
+            let request = route(&json!({"message": msg}), "TinyBot").unwrap();
+            assert_eq!(
+                request.target,
+                Target::Chat {
+                    chat_id: 7,
+                    message_id: 88,
+                    thread_id: None
+                }
+            );
+            assert_eq!(
+                request.action,
+                Action::Transcribe(Media {
+                    file_id: "download".into(),
+                    size: Some(5_000_000_000),
+                    duration: Some(12)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn guest_reply_uses_callers_id_and_answers_only_the_guest_query() {
+        let update = json!({"guest_message": {
+            "guest_query_id": "9912345678912345678", "chat": {"id": 123, "type": "private"},
+            "from": {"id": 42}, "text": "@TinyBot", "message_id": 99,
+            "reply_to_message": {"from": {"id": 123}, "video_note": {"file_id": "round"}}
+        }});
+        assert_eq!(
+            route(&update, "TinyBot"),
+            Some(Request {
+                target: Target::Guest("9912345678912345678".into()),
+                user_id: 42,
+                action: Action::Transcribe(Media {
+                    file_id: "round".into(),
+                    size: None,
+                    duration: None
+                })
+            })
+        );
+        assert!(route(&json!({"guest_message": message()}), "TinyBot").is_none());
+    }
+
+    #[test]
+    fn guest_with_missing_context_explains_how_to_send_media() {
+        let update = json!({"guest_message": {"from": {"id": 8}, "guest_query_id": "1", "text": "@TinyBot"}});
+        let request = route(&update, "TinyBot").unwrap();
+        assert!(matches!(request.action, Action::Text(s) if s.contains("@TinyBot")));
+    }
+
+    #[test]
+    fn group_handles_explicit_mentions_with_utf16_offsets_and_keeps_topic() {
+        let mut msg = message();
+        msg["chat"] = json!({"id": -100123, "type": "supergroup"});
+        msg["message_thread_id"] = json!(17);
+        msg["reply_to_message"] = json!({"voice": {"file_id": "v"}});
+        msg["text"] = json!("🎤 @tINyBoT, пожалуйста");
+        msg["entities"] = json!([{"type": "mention", "offset": 3, "length": 8}]);
+        let request = route(&json!({"message": msg}), "TinyBot").unwrap();
+        assert_eq!(
+            request.target,
+            Target::Chat {
+                chat_id: -100123,
+                message_id: 88,
+                thread_id: Some(17)
+            }
+        );
+        assert!(matches!(request.action, Action::Transcribe(m) if m.file_id == "v"));
+        msg["entities"][0]["type"] = json!("code");
+        assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+    }
+
+    #[test]
+    fn ignores_unaddressed_group_media_commands_and_similar_names() {
+        let mut msg = message();
+        msg["chat"] = json!({"id": -5, "type": "group"});
+        msg["audio"] = json!({"file_id": "a"});
+        for caption in ["", "@TinyBot2", "mail@tinybot", "/help", "/start@otherBot"] {
+            msg["caption"] = json!(caption);
+            assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+        }
+        msg["caption"] = json!("@TinyBot");
+        msg["caption_entities"] = json!([{"type": "mention", "offset": 0, "length": 8}]);
+        assert!(matches!(
+            route(&json!({"message": msg}), "TinyBot").unwrap().action,
+            Action::Transcribe(_)
+        ));
+    }
+
+    #[test]
+    fn recognizes_media_documents_but_skips_pdf_and_animation() {
+        let mut msg = message();
+        for (mime, name, accepted) in [
+            ("audio/mpeg", "file", true),
+            ("video/mp4", "file", true),
+            ("application/octet-stream", "file.MKV", true),
+            ("application/pdf", "file.pdf", false),
+        ] {
+            msg["document"] = json!({"file_id": "doc", "mime_type": mime, "file_name": name});
+            let action = route(&json!({"message": msg}), "TinyBot").unwrap().action;
+            assert_eq!(matches!(action, Action::Transcribe(_)), accepted);
+        }
+        msg["document"] = json!({"file_id": "doc", "mime_type": "video/mp4"});
+        msg["animation"] = json!({"file_id": "doc"});
+        assert!(matches!(
+            route(&json!({"message": msg}), "TinyBot").unwrap().action,
+            Action::Text(_)
+        ));
+    }
+
+    #[test]
+    fn help_takes_priority_over_replied_media_and_other_bots_are_ignored() {
+        let mut msg = message();
+        msg["reply_to_message"] = json!({"voice": {"file_id": "v"}});
+        for text in ["/start referral", "/help", "/help@TinyBot"] {
+            msg["text"] = json!(text);
+            assert_eq!(
+                route(&json!({"message": msg}), "TinyBot").unwrap().action,
+                help("TinyBot")
+            );
+        }
+        msg["from"]["is_bot"] = json!(true);
+        assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+        assert!(route(&json!({"inline_query": {}}), "TinyBot").is_none());
+    }
+}

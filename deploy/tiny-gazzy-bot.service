@@ -1,0 +1,31 @@
+[Unit]
+Description=tinyGazzyBot Telegram transcription
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=tiny-gazzy-bot
+WorkingDirectory=/var/lib/tiny-gazzy-bot
+EnvironmentFile=/etc/tiny-gazzy-bot.env
+ExecStart=/usr/local/bin/tiny-gazzy-bot
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+TasksMax=48
+MemoryMax=320M
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target

@@ -22,7 +22,7 @@ fn post(server: &Server, method: &str, result: Value) -> Value {
     body
 }
 
-fn queue() -> (Queue, mpsc::Receiver<Job>, mpsc::Sender<i64>) {
+fn queue() -> (Queue, mpsc::Receiver<Job>, mpsc::Sender<Finished>) {
     let (send, jobs) = mpsc::sync_channel(MAX_PENDING);
     let (finished, done) = mpsc::channel();
     (
@@ -30,6 +30,7 @@ fn queue() -> (Queue, mpsc::Receiver<Job>, mpsc::Sender<i64>) {
             pending: vec![],
             send,
             done,
+            recent: Recent::default(),
             max_secs: 600,
         },
         jobs,
@@ -53,7 +54,7 @@ fn rejects_large_and_excess_jobs_without_a_download_and_recovers_capacity() -> R
         queue.schedule(
             &api,
             Request {
-                target: Target::Chat {
+                target: Target {
                     chat_id: 7,
                     message_id: 9,
                     thread_id: None,
@@ -75,22 +76,48 @@ fn rejects_large_and_excess_jobs_without_a_download_and_recovers_capacity() -> R
     }
     responses.join().unwrap();
     assert_eq!(queue.pending.len(), MAX_PER_USER);
-    done.send(jobs.recv()?.user)?;
+    done.send(Finished {
+        user: jobs.recv()?.user,
+        private_text: None,
+        at: Instant::now(),
+    })?;
+    queue.collect();
     enqueue(&mut queue, 500, 3)?;
     assert_eq!(jobs.try_iter().count(), MAX_PER_USER);
     Ok(())
 }
 
 #[test]
-fn long_guest_text_uses_one_rich_edit() -> Result<()> {
+fn inline_selection_reaches_only_its_requester() -> Result<()> {
     let (api, mock) = server();
-    let text = "Слово <пример> ".repeat(600);
-    let reply = thread::spawn(move || post(&mock, "editMessageText", json!(true)));
-    api.finish_guest("inline", &text)?;
-    let body = reply.join().unwrap();
-    assert_eq!(body["inline_message_id"], "inline");
-    assert_eq!(body["rich_message"]["blocks"][0]["text"], text);
-    assert!(body.get("chat_id").is_none());
+    let responses = thread::spawn(move || {
+        for user in [7, 8, 9] {
+            let body = post(&mock, "answerInlineQuery", json!(true));
+            assert_eq!(body["is_personal"], true);
+            assert_eq!(body["cache_time"], 0);
+            if user == 7 {
+                assert_eq!(
+                    body["results"][0]["input_message_content"]["message_text"],
+                    "Проверка"
+                );
+            } else {
+                assert_eq!(body["results"], json!([]));
+                assert!(!body.to_string().contains("Проверка"));
+            }
+        }
+    });
+    let (mut queue, jobs, done) = queue();
+    done.send(Finished {
+        user: 7,
+        private_text: Some("Проверка".into()),
+        at: Instant::now(),
+    })?;
+    for user in [7, 8, 9] {
+        let update = json!({"inline_query":{"id":"a","from":{"id":user},"query":"descript","chat_type":"private"}});
+        queue.dispatch(&api, &update, "tinyGazzyBot", &[7, 8])?;
+    }
+    assert!(jobs.try_recv().is_err());
+    responses.join().unwrap();
     Ok(())
 }
 
@@ -132,33 +159,37 @@ fn telegram_to_ffmpeg_to_tinyasr_and_back() -> Result<()> {
         post(
             &mock,
             "getMe",
-            json!({"username":"tinyGazzyBot","supports_guest_queries":false}),
+            json!({"username":"tinyGazzyBot","supports_inline_queries":false}),
         );
-        assert_eq!(
-            post(&mock, "setMySettings", json!(true)),
-            json!({"supports_guest_queries":true})
-        );
+        let setup = post(&mock, "setMySettings", json!(true));
+        assert_eq!(setup["supports_inline_queries"], true);
+        assert!(setup.get("supports_guest_queries").is_none());
         let body = post(
             &mock,
             "getUpdates",
             json!([
-                {"update_id":4,"guest_message":{"guest_query_id":"query","text":"@tinyGazzyBot",
-                 "from":{"id":8},"chat":{"id":31,"type":"private"},
-                 "reply_to_message":{"video_note":{"file_id":"clip"}}}},
-                {"update_id":5,"message":{"message_id":35,"from":{"id":9},"chat":{"id":9,"type":"private"},
-                 "voice":{"file_id":"note"}}}
+                {"update_id":4,"inline_query":{"id":"query","query":"descript","from":{"id":8},"offset":"","chat_type":"group"}}
             ]),
         );
         assert_eq!(body["offset"], 4);
-        assert_eq!(body["allowed_updates"], json!(["message", "guest_message"]));
-        let answer = post(
+        assert_eq!(body["allowed_updates"], json!(["message", "inline_query"]));
+        let answer = post(&mock, "answerInlineQuery", json!(true));
+        assert_eq!(answer["inline_query_id"], "query");
+        let text = &answer["results"][0]["input_message_content"]["message_text"];
+        assert_eq!(text, "/asr@tinyGazzyBot");
+        let body = post(
             &mock,
-            "answerGuestQuery",
-            json!({"inline_message_id":"inline"}),
+            "getUpdates",
+            json!([
+                {"update_id":5,"message":{"message_id":34, "text":text, "via_bot":{"username":"tinyGazzyBot"},
+                 "from":{"id":8},"chat":{"id":-31,"type":"group"},
+                 "reply_to_message":{"video_note":{"file_id":"clip"}}}},
+                {"update_id":6,"message":{"message_id":35,"from":{"id":9},"chat":{"id":9,"type":"private"},
+                 "voice":{"file_id":"note"}}}
+            ]),
         );
-        assert_eq!(answer["guest_query_id"], "query");
-        assert_eq!(answer["result"]["type"], "article");
-        for (id, method) in [("clip", "editMessageText"), ("note", "sendMessage")] {
+        assert_eq!(body["offset"], 5);
+        for (id, chat, reply) in [("clip", -31, 34), ("note", 9, 35)] {
             let file = post(
                 &mock,
                 "getFile",
@@ -168,23 +199,27 @@ fn telegram_to_ffmpeg_to_tinyasr_and_back() -> Result<()> {
             let request = mock.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
             assert_eq!(request.url(), "/file/bot1:dummy/voice/file_9.oga");
             request.respond(Response::from_data(bytes.clone())).unwrap();
-            let body = post(&mock, method, json!(true));
-            assert!(body["text"].as_str().unwrap().contains(&expected), "{body}");
-            if id == "clip" {
-                assert_eq!(body["inline_message_id"], "inline");
-                assert!(body.get("chat_id").is_none());
-            } else {
-                assert_eq!(body["chat_id"], 9);
-                assert_eq!(body["reply_parameters"]["message_id"], 35);
-            }
+            let body = post(&mock, "sendMessage", json!(true));
+            assert!(body["text"].as_str().unwrap().contains(&expected));
+            assert_eq!(body["chat_id"], chat);
+            assert_eq!(body["reply_parameters"]["message_id"], reply);
         }
     });
-    let (mut queue, jobs, _done) = queue();
+    let (mut queue, jobs, done) = queue();
     let username = api.identify()?;
     for update in api.updates(4)? {
-        queue.schedule(&api, route::route(&update, &username).unwrap())?;
-        jobs.recv_timeout(Duration::from_secs(1))?
-            .execute(&api, &mut engine)?;
+        queue.dispatch(&api, &update, &username, &[])?;
+    }
+    assert!(jobs.try_recv().is_err());
+    for update in api.updates(5)? {
+        queue.dispatch(&api, &update, &username, &[])?;
+        let finished = jobs
+            .recv_timeout(Duration::from_secs(1))?
+            .execute(&api, &mut engine);
+        if finished.user == 8 {
+            assert!(finished.private_text.is_none());
+        }
+        done.send(finished)?;
     }
     server.join().unwrap();
     Ok(())

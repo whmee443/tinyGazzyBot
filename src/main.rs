@@ -68,6 +68,21 @@ impl Engine {
     }
 }
 
+fn bot_token() -> Result<String> {
+    match env::var("BOT_TOKEN") {
+        Ok(token) => Ok(token),
+        #[cfg(windows)]
+        Err(env::VarError::NotPresent) => {
+            let path = env::current_exe()?.with_file_name("bot.token");
+            let text = std::fs::read_to_string(&path).with_context(|| {
+                format!("Задайте BOT_TOKEN или сохраните токен в {}", path.display())
+            })?;
+            Ok(text.trim_start_matches('\u{feff}').to_owned())
+        }
+        Err(err) => Err(err).context("Задайте BOT_TOKEN в окружении"),
+    }
+}
+
 fn main() -> Result<()> {
     // The small ring backend supports conventional TLS 1.2/1.3, without hybrid PQ groups.
     #[allow(deprecated)]
@@ -78,7 +93,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => {
-            let token = env::var("BOT_TOKEN").context("Задайте BOT_TOKEN в окружении")?;
+            let token = bot_token()?;
             let api = telegram::Api::new(token.trim())?;
             let allowed = match env::var("ALLOWED_USER_IDS") {
                 Ok(value) => Some(value),

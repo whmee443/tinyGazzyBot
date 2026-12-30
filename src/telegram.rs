@@ -12,10 +12,8 @@ use ureq::Agent;
 use crate::route::Target;
 
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_TEXT: usize = 4096;
+pub const MAX_TEXT: usize = 4096;
 const POLL_SECONDS: u64 = 40;
-const EXCERPT: &str =
-    "…\n\nТекст не поместился в один ответ. Перешлите запись боту в личку для полной расшифровки.";
 
 #[derive(Clone)]
 pub struct Api {
@@ -83,7 +81,7 @@ impl Api {
                 return Ok(data["result"].take());
             }
             let code = data["error_code"].as_u64().unwrap_or(status.into());
-            if code == 429 && attempt == 0 {
+            if code == 429 && attempt == 0 && method != "answerInlineQuery" {
                 let delay = data["parameters"]["retry_after"].as_u64().unwrap_or(1);
                 thread::sleep(Duration::from_secs(delay.clamp(1, 120)));
                 continue;
@@ -101,10 +99,18 @@ impl Api {
     pub fn identify(&self) -> Result<String> {
         let me = self.call("getMe", json!({}))?;
         let name = me["username"].as_str().context("У бота нет username")?;
-        if me["supports_guest_queries"] != true
-            && let Err(error) = self.call("setMySettings", json!({"supports_guest_queries":true}))
+        if me["supports_inline_queries"] != true
+            && let Err(error) = self.call(
+                "setMySettings",
+                json!({
+                    "supports_inline_queries": true,
+                    "inline_query_placeholder": "descript — расшифровать запись"
+                }),
+            )
         {
-            eprintln!("{error}. Включите Guest Mode в @BotFather для вызова по упоминанию.");
+            eprintln!(
+                "{error}. Включите /setinline в @BotFather. Для групп доступна команда /asr@{name}."
+            );
         }
         Ok(name.to_owned())
     }
@@ -114,7 +120,7 @@ impl Api {
             "getUpdates",
             json!({
                 "offset": offset, "limit": 16, "timeout": POLL_SECONDS,
-                "allowed_updates": ["message", "guest_message"]
+                "allowed_updates": ["message", "inline_query"]
             }),
         )?;
         match data {
@@ -156,56 +162,17 @@ impl Api {
         Ok(tmp)
     }
 
-    pub fn guest(&self, query: &str, text: &str) -> Result<String> {
-        let sent = self.call(
-            "answerGuestQuery",
-            json!({
-                "guest_query_id": query,
-                "result": {
-                    "type": "article", "id": "transcript", "title": "Расшифровка",
-                    "input_message_content": {
-                        "message_text": text,
-                        "link_preview_options": {"is_disabled": true}
-                    }
-                }
-            }),
-        )?;
-        Ok(sent["inline_message_id"]
-            .as_str()
-            .context("Telegram не вернул inline_message_id")?
-            .to_owned())
-    }
-
-    pub fn finish_guest(&self, inline: &str, text: &str) -> Result<()> {
-        if text.encode_utf16().count() > MAX_TEXT {
-            let rich = json!({
-                "inline_message_id": inline,
-                "rich_message": {"blocks": [{"type":"paragraph", "text":text}]}
-            });
-            // A guest can only post once. Try the entire transcript as a rich message.
-            if self.call("editMessageText", rich).is_ok() {
-                return Ok(());
-            }
-        }
-        self.call(
-            "editMessageText",
-            json!({
-                "inline_message_id": inline, "text": guest_text(text),
-                "link_preview_options": {"is_disabled": true}
-            }),
-        )?;
+    pub fn answer_inline(&self, body: Value) -> Result<()> {
+        self.call("answerInlineQuery", body)?;
         Ok(())
     }
 
     pub fn reply(&self, target: &Target, text: &str) -> Result<()> {
-        let (chat_id, message_id, thread_id) = match target {
-            Target::Guest(query) => return self.guest(query, &guest_text(text)).map(|_| ()),
-            Target::Chat {
-                chat_id,
-                message_id,
-                thread_id,
-            } => (chat_id, message_id, thread_id),
-        };
+        let Target {
+            chat_id,
+            message_id,
+            thread_id,
+        } = target;
         let mut rest = text.trim();
         while !rest.is_empty() {
             let (part, next) = split(rest, MAX_TEXT);
@@ -225,14 +192,6 @@ impl Api {
         }
         Ok(())
     }
-}
-
-fn guest_text(text: &str) -> String {
-    if text.encode_utf16().count() <= MAX_TEXT {
-        return text.to_owned();
-    }
-    let (first, _) = split(text, MAX_TEXT - EXCERPT.encode_utf16().count());
-    format!("{first}{EXCERPT}")
 }
 
 fn split(text: &str, limit: usize) -> (&str, &str) {
@@ -261,10 +220,6 @@ mod tests {
         let (a, b) = split(&text, MAX_TEXT);
         assert_eq!(a.encode_utf16().count(), MAX_TEXT);
         assert_eq!(b, "🙂🙂");
-        let guest = guest_text(&text);
-        assert!(guest.encode_utf16().count() <= MAX_TEXT);
-        assert!(guest.ends_with(EXCERPT));
-        assert_eq!(guest_text(a), a);
     }
 
     #[test]

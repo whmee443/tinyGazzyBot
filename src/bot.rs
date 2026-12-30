@@ -1,4 +1,11 @@
-use std::{sync::mpsc, thread, time::Duration};
+mod inline;
+
+use inline::Recent;
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use crate::{
     Engine, media,
@@ -25,23 +32,37 @@ pub fn allowlist(value: Option<&str>) -> Result<Vec<i64>> {
         .collect()
 }
 
-enum Destination {
-    Reply(Target),
-    EditGuest(String),
-}
-
 struct Job {
     user: i64,
     media: Media,
-    destination: Destination,
+    target: Target,
+}
+
+struct Finished {
+    user: i64,
+    private_text: Option<String>,
+    at: Instant,
 }
 
 impl Job {
-    fn execute(self, api: &Api, engine: &mut Engine) -> Result<()> {
-        let text = process(api, engine, self.media);
-        match self.destination {
-            Destination::Reply(target) => api.reply(&target, &text),
-            Destination::EditGuest(id) => api.finish_guest(&id, &text),
+    fn execute(self, api: &Api, engine: &mut Engine) -> Finished {
+        let result = process(api, engine, self.media);
+        let text = match &result {
+            Ok(text) | Err(text) => text,
+        };
+        let sent = api.reply(&self.target, text);
+        let private_text = if let Err(error) = sent {
+            eprintln!("Не удалось отправить ответ. {error}");
+            None
+        } else if self.target.chat_id == self.user {
+            result.ok()
+        } else {
+            None
+        };
+        Finished {
+            user: self.user,
+            private_text,
+            at: Instant::now(),
         }
     }
 }
@@ -50,22 +71,23 @@ fn duration_error(max_secs: u64) -> String {
     format!("Запись длиннее {max_secs} с. Пришлите её по частям.")
 }
 
-fn process(api: &Api, engine: &mut Engine, media: Media) -> String {
+fn process(api: &Api, engine: &mut Engine, media: Media) -> Result<String, String> {
     let file = match api.download(&media.file_id) {
         Ok(file) => file,
         Err(err) => {
             eprintln!("Не удалось скачать запись. {err}");
-            return "Не удалось получить запись из Telegram. Пришлите файл до 20 МБ в личку."
-                .into();
+            return Err(
+                "Не удалось получить запись из Telegram. Пришлите файл до 20 МБ в личку.".into(),
+            );
         }
     };
     match engine.transcribe(file.path()) {
-        Ok(text) if text.trim().is_empty() => "Не удалось разобрать речь.".into(),
-        Ok(text) => text,
-        Err(err) if err.is::<media::TooLong>() => duration_error(engine.max_secs),
+        Ok(text) if text.trim().is_empty() => Err("Не удалось разобрать речь.".into()),
+        Ok(text) => Ok(text),
+        Err(err) if err.is::<media::TooLong>() => Err(duration_error(engine.max_secs)),
         Err(err) => {
             eprintln!("Ошибка обработки. {err}");
-            "Не удалось обработать запись. Проверьте, есть ли звуковая дорожка, или пришлите короткий фрагмент.".into()
+            Err("Не удалось обработать запись. Проверьте, есть ли звуковая дорожка, или пришлите короткий фрагмент.".into())
         }
     }
 }
@@ -73,11 +95,44 @@ fn process(api: &Api, engine: &mut Engine, media: Media) -> String {
 struct Queue {
     pending: Vec<i64>,
     send: mpsc::SyncSender<Job>,
-    done: mpsc::Receiver<i64>,
+    done: mpsc::Receiver<Finished>,
+    recent: Recent,
     max_secs: u64,
 }
 
 impl Queue {
+    fn collect(&mut self) {
+        for job in self.done.try_iter() {
+            if let Some(i) = self.pending.iter().position(|&id| id == job.user) {
+                self.pending.swap_remove(i);
+            }
+            if let Some(text) = job.private_text {
+                self.recent.insert(job.user, text, job.at);
+            }
+        }
+        self.recent.expire(Instant::now());
+    }
+
+    fn dispatch(
+        &mut self,
+        api: &Api,
+        update: &serde_json::Value,
+        username: &str,
+        allowed: &[i64],
+    ) -> Result<()> {
+        self.collect();
+        if let Some(query) = update.get("inline_query") {
+            if let Some(body) = self.recent.answer(query, username, allowed) {
+                api.answer_inline(body)?;
+            }
+        } else if let Some(request) = route::route(update, username)
+            && (allowed.is_empty() || allowed.contains(&request.user_id))
+        {
+            self.schedule(api, request)?;
+        }
+        Ok(())
+    }
+
     fn schedule(&mut self, api: &Api, request: Request) -> Result<()> {
         let Request {
             target,
@@ -99,27 +154,20 @@ impl Queue {
         }
 
         // Keep only IDs in the queue. Download media after the worker becomes free.
-        for user in self.done.try_iter() {
-            if let Some(i) = self.pending.iter().position(|&id| id == user) {
-                self.pending.swap_remove(i);
-            }
-        }
         if self.pending.len() >= MAX_PENDING
             || self.pending.iter().filter(|&&id| id == user_id).count() >= MAX_PER_USER
         {
             return api.reply(&target, BUSY);
         }
 
-        // Guest queries allow one answer. Acknowledge now, then edit that one message.
-        let destination = match target {
-            Target::Guest(query) => Destination::EditGuest(api.guest(&query, "Расшифровываю…")?),
-            chat => Destination::Reply(chat),
-        };
+        if target.chat_id == user_id {
+            self.recent.remove(user_id);
+        }
         self.send
             .send(Job {
                 user: user_id,
                 media,
-                destination,
+                target,
             })
             .map_err(|_| anyhow::anyhow!("Обработчик остановлен"))?;
         self.pending.push(user_id);
@@ -131,6 +179,7 @@ fn poll(api: Api, username: String, allowed: Vec<i64>, mut queue: Queue) {
     let mut offset = 0;
     let mut delay = 1;
     loop {
+        queue.collect();
         let updates = match api.updates(offset) {
             Ok(items) => items,
             Err(error) => {
@@ -146,14 +195,8 @@ fn poll(api: Api, username: String, allowed: Vec<i64>, mut queue: Queue) {
                 continue;
             };
             offset = id + 1;
-            let Some(request) = route::route(&update, &username) else {
-                continue;
-            };
-            if !allowed.is_empty() && !allowed.contains(&request.user_id) {
-                continue;
-            }
-            if let Err(error) = queue.schedule(&api, request) {
-                eprintln!("Ошибка постановки в очередь. {error}");
+            if let Err(error) = queue.dispatch(&api, &update, &username, &allowed) {
+                eprintln!("Ошибка обработки обновления. {error}");
             }
         }
     }
@@ -168,6 +211,7 @@ pub fn run(api: Api, mut engine: Engine, allowed: Vec<i64>) -> Result<()> {
         pending: Vec::new(),
         send,
         done,
+        recent: Recent::default(),
         max_secs: engine.max_secs,
     };
     let listener = api.clone();
@@ -177,11 +221,7 @@ pub fn run(api: Api, mut engine: Engine, allowed: Vec<i64>) -> Result<()> {
             poll(listener, username, allowed, queue);
         })?;
     for job in jobs {
-        let user = job.user;
-        if let Err(error) = job.execute(&api, &mut engine) {
-            eprintln!("Не удалось отправить ответ. {error}");
-        }
-        finished.send(user)?;
+        finished.send(job.execute(&api, &mut engine))?;
     }
     anyhow::bail!("Приём сообщений остановился")
 }

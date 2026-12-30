@@ -1,13 +1,10 @@
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    Chat {
-        chat_id: i64,
-        message_id: i64,
-        thread_id: Option<i64>,
-    },
-    Guest(String),
+pub struct Target {
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub thread_id: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,9 +28,11 @@ pub struct Request {
 }
 
 pub fn route(update: &Value, username: &str) -> Option<Request> {
-    let guest = update.get("guest_message");
-    let message = guest.or_else(|| update.get("message"))?;
-    if message["from"]["is_bot"] == true || message.get("sender_chat").is_some() {
+    let message = update.get("message")?;
+    if message["from"]["is_bot"] == true
+        || message.get("sender_chat").is_some()
+        || message.get("guest_query_id").is_some()
+    {
         return None;
     }
     let user_id = message["from"]["id"].as_i64()?;
@@ -42,29 +41,34 @@ pub fn route(update: &Value, username: &str) -> Option<Request> {
     let addressed_help = ["/start", "/help"]
         .iter()
         .any(|verb| command.eq_ignore_ascii_case(&format!("{verb}@{username}")));
-
-    // A guest chat ID can coincide with an unrelated bot chat. Never use it to reply.
-    let target = if guest.is_some() || message.get("guest_query_id").is_some() {
-        let query_id = message["guest_query_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())?;
-        Target::Guest(query_id.to_owned())
-    } else {
-        match message["chat"]["type"].as_str()? {
-            "private" => {}
-            "group" | "supergroup" if addressed_help || mentioned(message, username) => {}
-            _ => return None,
-        }
-        Target::Chat {
-            chat_id: message["chat"]["id"].as_i64()?,
-            message_id: message["message_id"].as_i64()?,
-            thread_id: message["message_thread_id"].as_i64(),
-        }
-    };
-
     let reply = message
         .get("reply_to_message")
         .or_else(|| message.get("external_reply"));
+    let addressed_asr = reply.is_some()
+        && text
+            .trim()
+            .strip_prefix("/asr@")
+            .is_some_and(|name| name.eq_ignore_ascii_case(username));
+
+    let group = match message["chat"]["type"].as_str()? {
+        "private" => false,
+        "group" | "supergroup" => true,
+        _ => return None,
+    };
+    // An inline transcript may itself contain a mention. Only handle our action in a group reply.
+    if let Some(bot) = message.get("via_bot") {
+        if !group || !addressed_asr || !bot["username"].as_str()?.eq_ignore_ascii_case(username) {
+            return None;
+        }
+    } else if group && !(addressed_help || addressed_asr || mentioned(message, username)) {
+        return None;
+    }
+    let target = Target {
+        chat_id: message["chat"]["id"].as_i64()?,
+        message_id: message["message_id"].as_i64()?,
+        thread_id: message["message_thread_id"].as_i64(),
+    };
+
     let action = if addressed_help || matches!(command, "/start" | "/help") {
         help(username)
     } else if let Some(media) = media(message).or_else(|| reply.and_then(media)) {
@@ -84,7 +88,8 @@ pub fn route(update: &Value, username: &str) -> Option<Request> {
 fn help(username: &str) -> Action {
     Action::Text(format!(
         "Пришлите мне в личку голосовое, кружок, аудиофайл или видео со звуком. Я верну текст.\n\n\
-         В другом чате нажмите «Ответить» на записи и отправьте @{username}. Расшифровку увидят участники чата."
+         В группе, куда меня добавили, нажмите «Ответить» на записи, введите @{username} descript и выберите «Расшифровать запись». Можно также ответить командой /asr@{username}. Текст увидят все участники группы.\n\n\
+         В личной переписке с другим человеком сначала перешлите запись мне. Получив текст, вернитесь в переписку, введите @{username} descript и выберите расшифровку, чтобы отправить её собеседнику. В течение 5 минут она доступна для выбора только вам."
     ))
 }
 
@@ -199,7 +204,7 @@ mod tests {
             let request = route(&json!({"message": msg}), "TinyBot").unwrap();
             assert_eq!(
                 request.target,
-                Target::Chat {
+                Target {
                     chat_id: 7,
                     message_id: 88,
                     thread_id: None
@@ -217,32 +222,36 @@ mod tests {
     }
 
     #[test]
-    fn guest_reply_uses_callers_id_and_answers_only_the_guest_query() {
-        let update = json!({"guest_message": {
-            "guest_query_id": "9912345678912345678", "chat": {"id": 123, "type": "private"},
-            "from": {"id": 42}, "text": "@TinyBot", "message_id": 99,
-            "reply_to_message": {"from": {"id": 123}, "video_note": {"file_id": "round"}}
-        }});
-        assert_eq!(
-            route(&update, "TinyBot"),
-            Some(Request {
-                target: Target::Guest("9912345678912345678".into()),
-                user_id: 42,
-                action: Action::Transcribe(Media {
-                    file_id: "round".into(),
-                    size: None,
-                    duration: None
-                })
-            })
-        );
-        assert!(route(&json!({"guest_message": message()}), "TinyBot").is_none());
+    fn inline_group_reply_accepts_command_from_our_bot() {
+        let mut msg = message();
+        msg["chat"] = json!({"type": "group", "id": -5});
+        msg["via_bot"] = json!({"username": "tinyGazzyBot"});
+        msg["reply_to_message"] = json!({"from": {"id": 123}, "voice": {"file_id": "recording"}});
+        for text in ["/asr@tinyGazzyBot", "/asr@tinygazzybot"] {
+            msg["text"] = json!(text);
+            let request = route(&json!({"message": msg}), "TinyGazzyBot").unwrap();
+            assert_eq!(request.user_id, 7);
+            assert!(matches!(request.action, Action::Transcribe(m) if m.file_id == "recording"));
+        }
     }
 
     #[test]
-    fn guest_with_missing_context_explains_how_to_send_media() {
-        let update = json!({"guest_message": {"from": {"id": 8}, "guest_query_id": "1", "text": "@TinyBot"}});
-        let request = route(&update, "TinyBot").unwrap();
-        assert!(matches!(request.action, Action::Text(s) if s.contains("@TinyBot")));
+    fn ignores_unverified_inline_actions_and_shared_transcripts() {
+        let mut msg = message();
+        msg["text"] = json!("/asr@TinyBot");
+        msg["chat"] = json!({"type": "supergroup", "id": -5});
+        msg["via_bot"] = json!({"username": "TinyBot"});
+        assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+        msg["reply_to_message"] = json!({"voice": {"file_id": "recording"}});
+        msg["via_bot"]["username"] = json!("OtherBot");
+        assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+
+        msg["via_bot"] = json!({"username": "TinyBot"});
+        msg["text"] = json!("@TinyBot");
+        assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+        msg["chat"] = json!({"type": "private", "id": 7});
+        msg["text"] = json!("/asr@TinyBot");
+        assert!(route(&json!({"message": msg}), "TinyBot").is_none());
     }
 
     #[test]
@@ -256,7 +265,7 @@ mod tests {
         let request = route(&json!({"message": msg}), "TinyBot").unwrap();
         assert_eq!(
             request.target,
-            Target::Chat {
+            Target {
                 chat_id: -100123,
                 message_id: 88,
                 thread_id: Some(17)
@@ -265,6 +274,33 @@ mod tests {
         assert!(matches!(request.action, Action::Transcribe(m) if m.file_id == "v"));
         msg["entities"][0]["type"] = json!("code");
         assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+    }
+
+    #[test]
+    fn group_transcribes_only_exact_asr_commands_addressed_to_this_bot_in_reply() {
+        let mut msg = message();
+        msg["chat"] = json!({"id": -5, "type": "group"});
+        msg["text"] = json!("/asr@tINyBoT");
+        msg["entities"] = json!([{"type": "bot_command", "offset": 0, "length": 12}]);
+        assert!(route(&json!({"message": msg}), "TinyBot").is_none());
+        for kind in ["voice", "video"] {
+            msg["reply_to_message"] = json!({(kind): {"file_id": "recording"}});
+            let request = route(&json!({"message": msg}), "TinyBot").unwrap();
+            assert!(matches!(request.action, Action::Transcribe(m) if m.file_id == "recording"));
+        }
+        for command in [
+            "/asr",
+            "/asr@OtherBot",
+            "/asr@TinyBot2",
+            "/asr@TinyBot extra",
+            "/other@TinyBot",
+        ] {
+            msg["text"] = json!(command);
+            assert!(
+                route(&json!({"message": msg}), "TinyBot").is_none(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

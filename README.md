@@ -1,98 +1,77 @@
-# tinyGazzyBot
+<div align="center">
 
-Telegram-бот на Rust переводит русскую речь в текст прямо на CPU сервера. Использует [Telegram TinyASR INT4](https://huggingface.co/TelegramMessenger/TinyASR), Silero VAD и системный FFmpeg. Внешний сервис распознавания, видеокарта, Python, база данных и входящий порт не нужны.
+# ▂▅█▃▆▂ &nbsp; tinyGazzyBot
 
-## Как пользоваться
+**Turn Russian voice messages and videos into Telegram replies on your own VPS.**
 
-- **В личке бота** отправьте голосовое, кружок, аудио или видео. Подойдут и документы с аудио или видео, например MP3, OGG, WAV, FLAC, M4A, MP4, MKV и WebM. Бот вернёт текст ответом на сообщение.
-- **В группе с ботом** выберите у голосового или кружка «Ответить», наберите `@tinyGazzyBot descript` и нажмите «Расшифровать запись». Выбор отправит в группу `/asr@tinyGazzyBot`. Бот получает команду вместе с исходным сообщением, если Telegram сохранил реплай. Результат виден всем участникам. Можно также отправить эту команду вручную в ответ на запись. [Режим приватности](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) разрешает адресные команды и сообщения через бота.
-- **В личном диалоге двух людей** перешлите запись в личку бота. Когда придёт текст, вернитесь к исходной записи, нажмите «Ответить», введите `@tinyGazzyBot descript` и выберите «Отправить последнюю расшифровку». Проверьте начало текста в подсказке перед отправкой. Если подходящей расшифровки нет, кнопка «Сначала перешлите запись боту» откроет личку бота. Переслать запись нужно самостоятельно.
+Rust &nbsp; · &nbsp; Telegram TinyASR INT4 &nbsp; · &nbsp; CPU only &nbsp; · &nbsp; FFmpeg
 
-Если вы установили свою копию, подставьте своё имя бота. [InlineQuery](https://core.telegram.org/bots/api#inlinequery) содержит введённый текст и тип чата, но не содержит исходного сообщения, голоса или ID чата. [ChosenInlineResult](https://core.telegram.org/bots/api#choseninlineresult) тоже не даёт доступа к исходной записи. Поэтому в переписке двух пользователей бот не может сам забрать вложение из реплая. В группе он должен быть участником, чтобы получить сообщение после выбора команды.
+**English** · [Русский](README.ru.md) &nbsp; / &nbsp; [Download v0.2.0](https://github.com/whmee443/tinyGazzyBot/releases/tag/v0.2.0) · [Manual setup](docs/manual.md) · [Roadmap](ROADMAP.md)
 
-При запуске программа проверяет `getMe` и включает [Inline Mode](https://core.telegram.org/bots/api#inline-mode) через `setMySettings`, если он отключён. Если Telegram отклонил запрос, используйте `/setinline` в [@BotFather](https://t.me/BotFather). Guest Mode не используется. В личке доступны `/start` и `/help`.
+</div>
 
-## Запуск на VPS с systemd
+Send the bot a voice note, round video, audio file or video with sound. FFmpeg extracts the first audio track, and TinyASR transcribes it locally in Russian. The bot sends the text back in Telegram. It needs one CPU thread by default and connects over outbound HTTPS.
 
-1. Создайте бота в [@BotFather](https://t.me/BotFather) командой `/newbot` и получите токен. Имя в Telegram зависит от доступности username. Токен нужен только на сервере.
-2. На Debian или Ubuntu установите FFmpeg. Если есть готовый архив Linux x86-64, распакуйте его и перейдите в каталог с программой. Для другой архитектуры соберите её из исходников по инструкции ниже.
+## Install on a VPS
 
-```sh
-sudo apt-get update
-sudo apt-get install -y --no-install-recommends ffmpeg ca-certificates
-tar -xzf tinyGazzyBot-linux-x86_64.tar.gz
-cd tinyGazzyBot
-```
+Use a fresh **Debian or Ubuntu x86-64** server with systemd, `curl`, CA certificates and `sudo`. Create a bot with `/newbot` in [@BotFather](https://t.me/BotFather). Stop any copy running on Windows or another server before moving the same token.
 
-3. Установите файлы. В открывшемся редакторе укажите токен в строке `BOT_TOKEN=`. Чтобы разрешить доступ только себе или друзьям, укажите числовые Telegram ID в `ALLOWED_USER_IDS`.
+Run this in an interactive SSH terminal. It downloads the [Linux binary](https://github.com/whmee443/tinyGazzyBot/releases/download/v0.2.0/tiny-gazzy-bot-linux-x86_64) and verifies its SHA-256 checksum before starting the wizard.
 
 ```sh
-sudo install -m 755 tiny-gazzy-bot /usr/local/bin/tiny-gazzy-bot
-sudo install -m 644 deploy/tiny-gazzy-bot.service /etc/systemd/system/
-sudo test -e /etc/tiny-gazzy-bot.env || sudo install -m 600 deploy/env.example /etc/tiny-gazzy-bot.env
-sudoedit /etc/tiny-gazzy-bot.env
-sudo systemctl daemon-reload
-sudo systemctl enable --now tiny-gazzy-bot
-sudo journalctl -u tiny-gazzy-bot -f
+release=https://github.com/whmee443/tinyGazzyBot/releases/download/v0.2.0
+binary=tiny-gazzy-bot-linux-x86_64
+cd "$(mktemp -d)" &&
+curl -fsSLO "$release/$binary" &&
+curl -fsSLO "$release/SHA256SUMS" &&
+sha256sum --check --ignore-missing SHA256SUMS &&
+chmod +x "$binary" &&
+sudo "./$binary" install
 ```
 
-При первом старте сервис скачает примерно 34 МиБ весов с GitHub и проверит SHA-256. Модели останутся в `/var/lib/tiny-gazzy-bot/models`. Для следующих запусков нужен только доступ к Telegram. Служба запускается от отдельного динамического пользователя, использует закрытый временный каталог, ограничена одним ядром и 320 МиБ памяти. После смены настроек выполните `sudo systemctl restart tiny-gazzy-bot`.
+**Just looking?** Replace the final line with `"./$binary" install --preview`. The demo needs no token, root access or network connection once downloaded.
 
-Бот использует long polling. Одновременно должен работать один экземпляр на токен. При ошибке 409 проверьте, не подключён ли webhook и не запущена ли вторая копия. Существующий webhook программа не удаляет.
+<p align="center"><img src="docs/setup.png" width="740" alt="Terminal wizard with a demo token, an allowed Telegram user ID, a ten-minute limit and one thread"></p>
 
-## Сборка из исходников
+1. Choose **English** or **Русский**. Use `Enter` to advance and `Esc` to cancel.
+2. Paste the token into the masked field. Enter your numeric Telegram user ID to keep the bot private. **An empty access list lets anyone use the bot.** Separate multiple IDs with commas.
+3. Keep 600 seconds and one thread for a small VPS. Review the settings, then press `→` and `Enter` to install.
+4. Open the link printed when the service is ready. Send `/start` and a short Russian voice note. Expect a text reply.
 
-Понадобятся актуальная стабильная версия Rust, компилятор C и FFmpeg в PATH. На Debian или Ubuntu для сборки установите `build-essential`. Если у VPS мало RAM, используйте готовый бинарник или собирайте на отдельной машине под архитектуру сервера.
+After confirmation, the installer checks the token and looks for an existing webhook. It installs missing FFmpeg and certificates via apt, saves the token in `/etc/tiny-gazzy-bot.env` with mode `0600` and enables the systemd service. First startup downloads and verifies about 34 MiB of model weights. The wizard waits for the first successful Telegram update request.
 
-```sh
-cargo build --locked --release
-install -m 755 target/release/tiny-gazzy-bot ./tiny-gazzy-bot
-```
+**Existing installation?** The wizard leaves existing files intact. See [settings](docs/manual.md#change-settings), [updates and rollback](docs/manual.md#update-and-roll-back) or [troubleshooting](docs/manual.md#troubleshooting). For another CPU architecture, [build from source](docs/manual.md#build-from-source).
 
-Далее выполните шаг 3 выше. Для ручной проверки без Telegram можно скачать веса и распознать локальный файл.
+## Use in Telegram
 
-```sh
-./tiny-gazzy-bot download
-./tiny-gazzy-bot transcribe example.ogg
-```
+Replace `tinyGazzyBot` with your bot's username.
 
-### Проверка на Windows
+| Chat | Action |
+| --- | --- |
+| With the bot | Send or forward a recording. Audio and video documents work too. |
+| Group with the bot | Reply to the recording with `/asr@tinyGazzyBot`. Alternatively, type `@tinyGazzyBot descript` in the reply and choose **Расшифровать запись**. Everyone in the group can read the reply. |
+| Private conversation with another person | Forward the recording to the bot first. Return to the conversation, type `@tinyGazzyBot descript` and choose **Отправить последнюю расшифровку** to share the result. |
 
-Положите `ffmpeg.exe` рядом с `tiny-gazzy-bot.exe` или добавьте его в PATH. Если переменная `BOT_TOKEN` не задана, программа на Windows читает файл `bot.token` рядом с исполняемым файлом. Вставьте в него только токен одной строкой. Это секрет в открытом виде. Храните его локально и не передавайте папку вместе с токеном. Git игнорирует файлы `*.token`.
+An [inline query](https://core.telegram.org/bots/api#inlinequery) carries no recording from your private reply. Only you can select your last successful private transcript for up to five minutes. Telegram sends it to the conversation when you choose the result. The bot tries to enable inline mode on startup. If suggestions are unavailable, use `/setinline` in @BotFather.
 
-Для локальной сборки в `dist\windows` запустите из корня проекта в PowerShell команду `.\dist\windows\tiny-gazzy-bot.exe`. После сборки через Cargo путь будет `.\target\release\tiny-gazzy-bot.exe`. Не запускайте второй экземпляр с тем же токеном. Приложение в консоли можно остановить сочетанием Ctrl+C.
+## On a small server
 
-## Параметры
+| Resource | Default |
+| --- | --- |
+| Input | Up to [20 MB](https://core.telegram.org/bots/api#getfile) per download and 10 minutes per recording |
+| Recognition | One worker, one INT4 model in memory, one CPU thread |
+| Service limits | 320 MiB of RAM and one CPU core of time, including FFmpeg |
+| Queue | Four requests including the active one, up to two per sender |
+| Storage | Verified models under `/var/lib/tiny-gazzy-bot/models`. No database. |
 
-| Переменная | По умолчанию | Назначение |
-|---|---|---|
-| `BOT_TOKEN` | требуется для бота | Токен из @BotFather |
-| `ALLOWED_USER_IDS` | доступ всем | Список ID через запятую. Проверяется автор запроса, включая inline. Для общего доступа удалите переменную целиком |
-| `ASR_THREADS` | 1 | Потоки TinyASR, от 1 до 16. Для 1 vCPU оставьте 1 |
-| `MAX_SECONDS` | 600 | Длительность одной записи в секундах, от 1 до 7200 |
-| `JOB_TIMEOUT` | 180 | Время жизни конвейера FFmpeg в секундах, включая ожидание чтения звука моделью, от 1 до 7200 |
-| `MODEL_DIR` | `models` | Каталог весов относительно рабочей папки процесса |
+FFmpeg streams 16 kHz mono audio to the recognizer. A temporary copy of the input lets FFmpeg seek through video containers. The bot removes it after processing and keeps transcript text out of logs. Telegram retains messages. The private inline cache holds up to 32 results of at most 64 KiB each in RAM. Restarting clears the cache and queue.
 
-[Облачный Bot API](https://core.telegram.org/bots/api#getfile) даёт скачивать файлы до 20 МБ. Для более тяжёлого видео отправьте звуковую дорожку отдельно. Бот проверяет размер при скачивании и длительность по фактическому объёму PCM. Для длинного текста в обычном чате он отправляет несколько сообщений. В inline для длинных текстов используется [rich message](https://core.telegram.org/bots/api#inputrichmessage).
+<details>
+<summary>Model, measurements and test commands</summary>
 
-## Ресурсы и данные
+The [pinned model files](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models) are `en-ru-uk.tzf` and `silero_vad.onnx`. Recognition is fixed to `ru`. See the [vendored engine and license](vendor/README.md).
 
-Один обработчик держит в памяти одну модель `en-ru-uk.tzf` с фиксированным языком `ru`. Веса загружаются из [зафиксированной версии TinyASR](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models) и проверяются при каждом старте. Исходники движка и его лицензия находятся в [vendor](vendor/README.md).
-
-Одновременно допускается четыре задания с учётом активного, до двух от одного пользователя. В очереди хранятся только метаданные. После перезапуска незавершённые задания нужно отправить повторно. Временный файл исходной записи нужен, чтобы FFmpeg мог прочитать метаданные в конце MP4. Программа удаляет его по завершении обработки, в том числе при обычной ошибке. FFmpeg извлекает первую звуковую дорожку в моно 16 кГц, без перекодирования видео. PCM передаётся по трубе порциями по секунде. Бот не пишет текст в журнал. Сами сообщения остаются в Telegram.
-
-Для inline последняя успешная расшифровка из лички доступна только отправителю до 5 минут. Она хранится в оперативной памяти и очищается при ближайшем опросе после истечения срока. Ограничения составляют 32 пользователя и 64 КиБ на текст. При переполнении старейший результат вытесняется. Групповые расшифровки и сообщения об ошибках не попадают в подсказки. В [answerInlineQuery](https://core.telegram.org/bots/api#answerinlinequery) передаются `is_personal=true` и `cache_time=0`. Публикацию текста в переписке запускает только выбор результата пользователем.
-
-Контрольный замер в WSL2 на Ryzen 5 7500F, один логический процессор через `taskset -c 0`, Linux x86-64 musl, FFmpeg 8.1.4. Для проверки использовался зацикленный [образец русской речи](https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU/irina/medium/samples), перекодированный в OGG Opus. Время включает запуск CLI, проверку локальных весов и распознавание, без сети.
-
-| Длительность | Время обработки |
-|---|---|
-| 60 с | 1,98 с |
-| 599 с | 17,79 с |
-
-В длинном тесте наибольшая сумма RSS программы и FFmpeg при опросе раз в 100 мс составила около 106,5 МиБ. Скорость, потребление памяти и качество текста зависят от CPU, сборки FFmpeg и записи. Потребление электричества не измерялось.
-
-## Тесты
+A local test on a Ryzen 5 7500F under WSL2, pinned to one logical CPU, took 1.98 seconds for 60 seconds of speech and 17.79 seconds for 599 seconds. The longer run peaked at about 106.5 MiB combined RSS, sampled every 100 ms. The test used the Linux musl build, FFmpeg 8.1.4 and a looped [Russian sample](https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU/irina/medium/samples) in Ogg Opus. Times include CLI startup and local model verification. VPS results will vary. Power consumption was not measured.
 
 ```sh
 cargo fmt --check
@@ -102,4 +81,18 @@ cargo run --locked --release -- download
 cargo test --release --locked -- --include-ignored
 ```
 
-Последняя команда использует локальный HTTP-сервер для имитации Bot API, реальный FFmpeg и скачанную модель. По умолчанию она проверяет тишину. Для проверки речи передайте `TEST_AUDIO` с путём к записи и `TEST_PHRASE` с ожидаемой подстрокой. Токен не нужен.
+The final suite uses a mock Telegram API, real FFmpeg and local weights. It defaults to silence. Set `TEST_AUDIO` to a recording path and `TEST_PHRASE` to an expected substring to test speech. No bot token is required.
+
+</details>
+
+## Run locally
+
+Install stable Rust, a C toolchain and FFmpeg. Run from the repository root. The first command builds the bot, the next downloads the weights and the last transcribes a local file without contacting Telegram.
+
+```sh
+cargo build --release --locked
+./target/release/tiny-gazzy-bot download
+./target/release/tiny-gazzy-bot transcribe example.ogg
+```
+
+On Windows, put `ffmpeg.exe` on `PATH` or next to the executable. If `BOT_TOKEN` is unset, the bot reads `bot.token` next to the executable. Keep this one-line plaintext file private. Run `.\target\release\tiny-gazzy-bot.exe` in PowerShell and stop it with `Ctrl+C`. The installer targets Linux.

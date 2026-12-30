@@ -87,6 +87,22 @@ fn rejects_large_and_excess_jobs_without_a_download_and_recovers_capacity() -> R
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn installer_only_reads_bot_identity_and_webhook() -> Result<()> {
+    let (api, mock) = server();
+    let responses = thread::spawn(move || {
+        for url in ["", "https://example.org/hook"] {
+            post(&mock, "getMe", json!({"username": "demo_bot"}));
+            post(&mock, "getWebhookInfo", json!({"url": url}));
+        }
+    });
+    assert_eq!(api.check_install()?, "demo_bot");
+    assert!(api.check_install().is_err());
+    responses.join().unwrap();
+    Ok(())
+}
+
 #[test]
 fn inline_selection_reaches_only_its_requester() -> Result<()> {
     let (api, mock) = server();
@@ -172,6 +188,7 @@ fn telegram_to_ffmpeg_to_tinyasr_and_back() -> Result<()> {
             ]),
         );
         assert_eq!(body["offset"], 4);
+        assert_eq!(body["timeout"], 0);
         assert_eq!(body["allowed_updates"], json!(["message", "inline_query"]));
         let answer = post(&mock, "answerInlineQuery", json!(true));
         assert_eq!(answer["inline_query_id"], "query");
@@ -189,6 +206,7 @@ fn telegram_to_ffmpeg_to_tinyasr_and_back() -> Result<()> {
             ]),
         );
         assert_eq!(body["offset"], 5);
+        assert_eq!(body["timeout"], 40);
         for (id, chat, reply) in [("clip", -31, 34), ("note", 9, 35)] {
             let file = post(
                 &mock,
@@ -207,11 +225,11 @@ fn telegram_to_ffmpeg_to_tinyasr_and_back() -> Result<()> {
     });
     let (mut queue, jobs, done) = queue();
     let username = api.identify()?;
-    for update in api.updates(4)? {
+    for update in api.updates(4, true)? {
         queue.dispatch(&api, &update, &username, &[])?;
     }
     assert!(jobs.try_recv().is_err());
-    for update in api.updates(5)? {
+    for update in api.updates(5, false)? {
         queue.dispatch(&api, &update, &username, &[])?;
         let finished = jobs
             .recv_timeout(Duration::from_secs(1))?

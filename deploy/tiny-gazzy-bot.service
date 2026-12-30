@@ -4,7 +4,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=12min
 DynamicUser=yes
 StateDirectory=tiny-gazzy-bot
 WorkingDirectory=/var/lib/tiny-gazzy-bot

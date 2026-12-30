@@ -177,10 +177,11 @@ impl Queue {
 
 fn poll(api: Api, username: String, allowed: Vec<i64>, mut queue: Queue) {
     let mut offset = 0;
+    let mut starting = true;
     let mut delay = 1;
     loop {
         queue.collect();
-        let updates = match api.updates(offset) {
+        let updates = match api.updates(offset, starting) {
             Ok(items) => items,
             Err(error) => {
                 eprintln!("{error}");
@@ -189,6 +190,13 @@ fn poll(api: Api, username: String, allowed: Vec<i64>, mut queue: Queue) {
                 continue;
             }
         };
+        if starting {
+            #[cfg(target_os = "linux")]
+            if let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
+                eprintln!("systemd notification failed: {error}");
+            }
+            starting = false;
+        }
         delay = 1;
         for update in updates {
             let Some(id) = update["update_id"].as_i64() else {

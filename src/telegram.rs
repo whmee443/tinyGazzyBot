@@ -96,6 +96,18 @@ impl Api {
         unreachable!()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn check_install(&self) -> Result<String> {
+        let me = self.call("getMe", json!({}))?;
+        let name = me["username"].as_str().context("Missing bot username")?;
+        let info = self.call("getWebhookInfo", json!({}))?;
+        ensure!(
+            info["url"] == "",
+            "Webhook active. Disconnect it before using long polling. / Отключите webhook перед установкой."
+        );
+        Ok(name.to_owned())
+    }
+
     pub fn identify(&self) -> Result<String> {
         let me = self.call("getMe", json!({}))?;
         let name = me["username"].as_str().context("У бота нет username")?;
@@ -115,11 +127,12 @@ impl Api {
         Ok(name.to_owned())
     }
 
-    pub fn updates(&self, offset: i64) -> Result<Vec<Value>> {
+    pub fn updates(&self, offset: i64, starting: bool) -> Result<Vec<Value>> {
+        let timeout = if starting { 0 } else { POLL_SECONDS };
         let data = self.call(
             "getUpdates",
             json!({
-                "offset": offset, "limit": 16, "timeout": POLL_SECONDS,
+                "offset": offset, "limit": 16, "timeout": timeout,
                 "allowed_updates": ["message", "inline_query"]
             }),
         )?;

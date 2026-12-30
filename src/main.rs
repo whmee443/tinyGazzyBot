@@ -1,5 +1,7 @@
 mod asr;
 mod bot;
+#[cfg(target_os = "linux")]
+mod install;
 mod media;
 mod route;
 mod telegram;
@@ -16,9 +18,11 @@ use anyhow::{Context, Result, bail, ensure};
 use asr::Asr;
 
 const USAGE: &str = "tinyGazzyBot
-  tiny-gazzy-bot                 запустить бота с BOT_TOKEN
-  tiny-gazzy-bot download        скачать и проверить TinyASR INT4
-  tiny-gazzy-bot transcribe FILE распознать локальный файл без Telegram";
+  tiny-gazzy-bot                  Run with BOT_TOKEN
+  tiny-gazzy-bot download         Download and verify TinyASR INT4
+  tiny-gazzy-bot transcribe FILE  Transcribe a recording offline
+  tiny-gazzy-bot install          Set up a Debian or Ubuntu VPS (Linux)
+  tiny-gazzy-bot install --preview  Try the setup wizard without making changes (Linux)";
 
 fn number(name: &str, default: u64, max: u64) -> Result<u64> {
     let n = match env::var(name) {
@@ -92,6 +96,13 @@ fn main() -> Result<()> {
     let dir = env::var_os("MODEL_DIR").map_or_else(|| PathBuf::from("models"), PathBuf::from);
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        #[cfg(target_os = "linux")]
+        [key] if key == "install" => install::run(false)?,
+        #[cfg(target_os = "linux")]
+        [key, option] if key == "install" && option == "--preview" => install::run(true)?,
+        [key] if key == "--version" || key == "-V" => {
+            println!("tinyGazzyBot {}", env!("CARGO_PKG_VERSION"))
+        }
         [] => {
             let token = bot_token()?;
             let api = telegram::Api::new(token.trim())?;
